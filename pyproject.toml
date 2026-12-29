@@ -6,3 +6,8 @@ target-version = "py39"
 select = ["E", "W", "F", "I", "N"]
 # Preserve the transport's established class, method, argument, and local names.
 ignore = ["N801", "N802", "N803", "N806", "N817"]
+
+[tool.pytest.ini_options]
+markers = [
+    "acceptance: runs the s3 method against local fakes and apt-get",
+]

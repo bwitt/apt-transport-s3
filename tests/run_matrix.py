@@ -110,6 +110,8 @@ def run_version(minor, venv_root):
             "pytest_cov",
             "-p",
             "no:cacheprovider",
+            "-m",
+            "not acceptance",
             "--cov=apt_transport_s3",
             "--cov-report=term-missing",
             f"--cov-report=json:{coverage_file}",

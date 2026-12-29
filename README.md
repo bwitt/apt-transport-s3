@@ -124,6 +124,12 @@ CPython 3.9 through 3.14. Each version runs in an isolated environment under
 to `test-report.md`. Set `PYTHON_VERSIONS` to test a subset, for example
 `make tests PYTHON_VERSIONS=3.9`.
 
+The acceptance tests in `tests/acceptance` run the method against a local fake
+S3 (with SigV4 signature checks) and a fake EC2 metadata service, both directly
+over the APT method protocol and through a real, unprivileged `apt-get`. They
+need `openssl`, `apt-get` and `dpkg-deb`, and are skipped without them. Run
+them with `pytest -m acceptance`.
+
 The module will run in interactive mode.  It accepts on `stdin` and outputs on
 `stdout`.  The messages it accepts on stdin
 are in the following format and
