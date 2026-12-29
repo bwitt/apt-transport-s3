@@ -5,7 +5,7 @@ import socket
 from unittest.mock import Mock, call
 
 import pytest
-from conftest import MODULE, FakeResponse, make_ssl_error
+from conftest import MODULE, FakeResponse, make_http_error, make_ssl_error
 
 LAST_MODIFIED = "Wed, 21 Oct 2015 07:28:00 GMT"
 
@@ -188,6 +188,37 @@ def test_fetch_reports_and_drains_http_error(method, tmp_path, capsys):
     assert "400 URI Failure" in output
     assert "403  Forbidden  [Denied] No access" in output
     assert "FailReason: HttpError403" in output
+
+
+@pytest.mark.parametrize(
+    "body, detail",
+    [
+        (
+            b"<Error><Code>ExpiredToken</Code>"
+            b"<Message>The provided token has expired.</Message></Error>",
+            "[ExpiredToken] The provided token has expired.",
+        ),
+        (b"<html><body>Bad Request</body></html", ""),
+        (b"", ""),
+        (b"<Error><Code>InvalidRequest</Code></Error>", ""),
+    ],
+)
+def test_fetch_reports_bad_request_error_body(
+    method, credentials, tmp_path, monkeypatch, capsys, body, detail
+):
+    error = make_http_error(400, body, msg="Bad Request")
+    monkeypatch.setattr(
+        MODULE.urllib.request, "urlopen", Mock(side_effect=error)
+    )
+    monkeypatch.setattr(credentials, "_request", Mock(return_value=Mock()))
+    method.iam = credentials
+
+    method.fetch(acquire(tmp_path / "Release"))
+
+    output = capsys.readouterr().out
+    assert "400 URI Failure" in output
+    assert f"Message: 400  Bad Request  {detail}\n" in output
+    assert "FailReason: HttpError400" in output
 
 
 @pytest.mark.parametrize(

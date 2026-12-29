@@ -208,21 +208,6 @@ def test_uriopen_returns_successful_response(credentials, monkeypatch):
     assert urlopen.call_args.args == (request, None, 30)
 
 
-def test_uriopen_exposes_s3_error_message(credentials, monkeypatch):
-    error = make_http_error(
-        400, b"<Error><Message>Bad token</Message></Error>"
-    )
-    monkeypatch.setattr(
-        MODULE.urllib.request, "urlopen", Mock(side_effect=error)
-    )
-    monkeypatch.setattr(credentials, "_request", Mock(return_value=Mock()))
-
-    result = credentials.uriopen("s3://bucket/key")
-
-    assert result is error
-    assert result.msg == "HTTP Error 400: Error - Bad token"
-
-
 def test_uriopen_follows_regional_redirect_and_caches_region(
     credentials, monkeypatch
 ):
@@ -295,8 +280,9 @@ def test_uriopen_disables_redirect_for_custom_endpoint(
     assert result.msg.endswith("set Region in s3auth.conf")
 
 
-def test_uriopen_returns_other_http_errors(credentials, monkeypatch):
-    error = make_http_error(403)
+@pytest.mark.parametrize("code", [400, 403])
+def test_uriopen_returns_other_http_errors(credentials, monkeypatch, code):
+    error = make_http_error(code, b"<html>Bad Request</html")
     monkeypatch.setattr(
         MODULE.urllib.request, "urlopen", Mock(side_effect=error)
     )
