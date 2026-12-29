@@ -3,7 +3,6 @@ import hmac
 import json
 import os
 import socket
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -45,20 +44,38 @@ def test_credentials_initialises_metadata_urls(s3):
     assert credentials.instance_metadata == (
         "http://169.254.169.254/latest/dynamic/instance-identity/document"
     )
+    assert credentials.config == {}
+    assert credentials.bucket_configs == {}
+    assert credentials.bucket_settings == {}
     assert credentials.bucket_regions == {}
-    assert credentials.default_region is None
-    assert credentials.default_endpoint is None
-    assert credentials.path_style is False
-    assert credentials.anonymous is False
 
 
-def test_region_cache_returns_cached_and_default_regions(credentials):
-    region_for_bucket = credentials._AWSCredentials__get_region_for_bucket
+def test_settings_are_cached_per_bucket(credentials):
+    get_settings = credentials._AWSCredentials__get_settings
 
-    assert region_for_bucket("one") == "eu-west-1"
-    credentials.bucket_regions["one"] = "us-east-1"
-    assert region_for_bucket("one") == "us-east-1"
-    assert region_for_bucket("two") == "eu-west-1"
+    settings = get_settings("one")
+    credentials.config["Region"] = "us-east-1"
+
+    assert get_settings("one") is settings
+    assert settings.region == "eu-west-1"
+    assert get_settings("two").region == "us-east-1"
+
+
+def test_settings_errors_are_retried(credentials, monkeypatch):
+    settings = Mock()
+    load_settings = Mock(
+        side_effect=[Exception("metadata unavailable"), settings]
+    )
+    monkeypatch.setattr(
+        credentials, "_AWSCredentials__load_settings", load_settings
+    )
+    get_settings = credentials._AWSCredentials__get_settings
+
+    with pytest.raises(Exception, match="metadata unavailable"):
+        get_settings("bucket")
+    assert get_settings("bucket") is settings
+    assert get_settings("bucket") is settings
+    assert load_settings.call_count == 2
 
 
 def test_imds_token_request_uses_put_and_closes_response(
@@ -340,6 +357,7 @@ def test_get_region_prefers_config_or_falls_back_to_metadata(
         config["Region"] = configured
     request_json = Mock(return_value={"region": "metadata-region"})
     monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.setattr(
         credentials, "_AWSCredentials__request_json", request_json
     )
@@ -356,35 +374,56 @@ def test_get_region_prefers_config_or_falls_back_to_metadata(
         request_json.assert_called_once_with(credentials.instance_metadata)
 
 
+def test_get_region_uses_environment_and_caches_metadata_region(
+    credentials, monkeypatch
+):
+    get_region = credentials._AWSCredentials__get_region
+    request_json = Mock(return_value={"region": "metadata-region"})
+    monkeypatch.setattr(
+        credentials, "_AWSCredentials__request_json", request_json
+    )
+    monkeypatch.setenv("AWS_REGION", "ap-south-1")
+
+    assert get_region({}) == "ap-south-1"
+    monkeypatch.delenv("AWS_REGION")
+    assert get_region({}) == "metadata-region"
+    assert get_region({"Region": ""}) == "metadata-region"
+    request_json.assert_called_once_with(credentials.instance_metadata)
+
+
 def test_endpoint_selection(credentials):
     get_endpoint = credentials._AWSCredentials__get_endpoint_for_region
 
-    assert get_endpoint("eu-west-1") == "s3.eu-west-1.amazonaws.com"
-    assert get_endpoint("cn-north-1") == "s3.cn-north-1.amazonaws.com.cn"
-    credentials.default_endpoint = "objects.example.test"
-    assert get_endpoint("eu-west-1") == "objects.example.test"
+    assert get_endpoint(None, "eu-west-1") == "s3.eu-west-1.amazonaws.com"
+    assert get_endpoint(None, "cn-north-1") == (
+        "s3.cn-north-1.amazonaws.com.cn"
+    )
+    assert get_endpoint("objects.example.test", "eu-west-1") == (
+        "objects.example.test"
+    )
 
 
 @pytest.mark.parametrize(
     "config, expected",
     [
-        (SimpleNamespace(as_bool=Mock(return_value=True)), True),
-        (SimpleNamespace(as_bool=Mock(return_value=False)), False),
-        (SimpleNamespace(as_bool=Mock(side_effect=KeyError)), False),
-        (SimpleNamespace(as_bool=Mock(side_effect=AttributeError)), False),
+        ({"PathStyle": "True"}, True),
+        ({"PathStyle": "off"}, False),
+        ({}, False),
     ],
 )
-def test_path_style_configuration(credentials, config, expected):
-    assert credentials._AWSCredentials__get_path_style(config) is expected
-    assert credentials.path_style is expected
+def test_bool_configuration(s3, credentials, config, expected):
+    result = credentials._AWSCredentials__get_bool(
+        s3.ConfigObj(config), "PathStyle"
+    )
+
+    assert result is expected
 
 
-@pytest.mark.parametrize("key", ["PathStyle", "Anonymous"])
-def test_bool_options_reject_non_boolean(credentials, key):
-    config = SimpleNamespace(as_bool=Mock(return_value="yes"))
+def test_bool_configuration_rejects_non_boolean(s3, credentials):
+    config = s3.ConfigObj({"PathStyle": "maybe"})
 
-    with pytest.raises(TypeError, match=f"{key} must be a boolean"):
-        credentials._AWSCredentials__get_bool(config, key)
+    with pytest.raises(ValueError):
+        credentials._AWSCredentials__get_bool(config, "PathStyle")
 
 
 def test_get_credentials_reads_complete_config(s3, tmp_path, monkeypatch):
@@ -404,14 +443,102 @@ def test_get_credentials_reads_complete_config(s3, tmp_path, monkeypatch):
     credentials = s3.AWSCredentials(str(config))
 
     credentials.get_credentials()
+    settings = credentials._AWSCredentials__get_settings("bucket")
 
-    assert credentials.access_key == "config-key"
-    assert credentials.secret_key == "config-secret"
-    assert credentials.token == "config-token"
-    assert credentials.default_region == "us-east-2"
-    assert credentials.default_endpoint == "s3.example.test"
-    assert credentials.path_style is True
+    assert settings.access_key == "config-key"
+    assert settings.secret_key == "config-secret"
+    assert settings.token == "config-token"
+    assert settings.region == "us-east-2"
+    assert settings.endpoint == "s3.example.test"
+    assert settings.path_style is True
+    assert settings.anonymous is False
     request_json.assert_not_called()
+
+
+def test_get_credentials_reads_bucket_sections(s3, tmp_path, monkeypatch):
+    config = tmp_path / "s3auth.conf"
+    config.write_text(
+        "AccessKeyId = config-key\n"
+        "SecretAccessKey = config-secret\n"
+        "Region = us-east-2\n"
+        "[other]\n"
+        "AccessKeyId = other-key\n"
+        "SecretAccessKey = other-secret\n"
+        "Region = eu-west-2\n"
+        "PathStyle = True\n"
+        "[region-only]\n"
+        "Region = eu-north-1\n"
+        "[public]\n"
+        "Anonymous = True\n"
+    )
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "env-key")
+    credentials = s3.AWSCredentials(str(config))
+
+    credentials.get_credentials()
+    get_settings = credentials._AWSCredentials__get_settings
+
+    assert set(credentials.bucket_configs) == {
+        "other",
+        "region-only",
+        "public",
+    }
+    default = get_settings("bucket")
+    assert (default.access_key, default.region) == ("config-key", "us-east-2")
+    assert default.path_style is False
+    other = get_settings("other")
+    assert (other.access_key, other.secret_key) == (
+        "other-key",
+        "other-secret",
+    )
+    assert (other.region, other.path_style) == ("eu-west-2", True)
+    region_only = get_settings("region-only")
+    assert (region_only.access_key, region_only.region) == (
+        "config-key",
+        "eu-north-1",
+    )
+    public = get_settings("public")
+    assert public.anonymous is True
+    assert public.access_key is None
+    assert public.region == "us-east-2"
+
+
+def test_bucket_section_keys_do_not_inherit_top_level_keys(credentials):
+    credentials.bucket_configs["other"] = {"AccessKeyId": "other-key"}
+    credentials.bucket_configs["signed"] = {
+        "AccessKeyId": "signed-key",
+        "SecretAccessKey": "signed-secret",
+    }
+    get_settings = credentials._AWSCredentials__get_settings
+
+    with pytest.raises(Exception, match="SecretAccessKey required"):
+        get_settings("other")
+    signed = get_settings("signed")
+    assert (signed.access_key, signed.secret_key) == (
+        "signed-key",
+        "signed-secret",
+    )
+    assert signed.token is None
+    assert signed.region == "eu-west-1"
+
+
+def test_bucket_section_without_keys_uses_environment(
+    s3, tmp_path, monkeypatch
+):
+    config = tmp_path / "s3auth.conf"
+    config.write_text("Region = us-east-2\n[bucket]\nPathStyle = True\n")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "env-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "env-secret")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+    credentials = s3.AWSCredentials(str(config))
+
+    credentials.get_credentials()
+    settings = credentials._AWSCredentials__get_settings("bucket")
+
+    assert (settings.access_key, settings.secret_key) == (
+        "env-key",
+        "env-secret",
+    )
+    assert settings.path_style is True
 
 
 def test_get_credentials_uses_environment(s3, monkeypatch):
@@ -422,11 +549,12 @@ def test_get_credentials_uses_environment(s3, monkeypatch):
     credentials = s3.AWSCredentials("/definitely/missing")
 
     credentials.get_credentials()
+    settings = credentials._AWSCredentials__get_settings("bucket")
 
-    assert credentials.access_key == "env-key"
-    assert credentials.secret_key == "env-secret"
-    assert credentials.token == "env-token"
-    assert credentials.default_region == "ap-south-1"
+    assert settings.access_key == "env-key"
+    assert settings.secret_key == "env-secret"
+    assert settings.token == "env-token"
+    assert settings.region == "ap-south-1"
 
 
 def test_get_credentials_loads_region_from_metadata(s3, monkeypatch):
@@ -441,9 +569,10 @@ def test_get_credentials_loads_region_from_metadata(s3, monkeypatch):
     )
 
     credentials.get_credentials()
+    settings = credentials._AWSCredentials__get_settings("bucket")
 
-    assert credentials.default_region == "metadata-region"
-    assert credentials.token is None
+    assert settings.region == "metadata-region"
+    assert settings.token is None
 
 
 def test_get_credentials_skips_keys_when_anonymous(s3, tmp_path, monkeypatch):
@@ -461,9 +590,11 @@ def test_get_credentials_skips_keys_when_anonymous(s3, tmp_path, monkeypatch):
     )
 
     credentials.get_credentials()
+    settings = credentials._AWSCredentials__get_settings("bucket")
 
-    assert credentials.anonymous is True
-    assert credentials.default_region == "us-east-2"
+    assert settings.anonymous is True
+    assert settings.access_key is None
+    assert settings.region == "us-east-2"
     get_role.assert_not_called()
     request_json.assert_not_called()
 
@@ -493,14 +624,17 @@ def test_get_credentials_loads_role_credentials(s3, monkeypatch):
     )
 
     credentials.get_credentials()
+    settings = credentials._AWSCredentials__get_settings("bucket")
+    other = credentials._AWSCredentials__get_settings("other")
 
     get_role.assert_called_once_with()
     request_json.assert_called_once_with(
         credentials.credentials_metadata + "apt-role"
     )
-    assert credentials.access_key == "role-key"
-    assert credentials.secret_key == "role-secret"
-    assert credentials.token == "role-token"
+    assert settings.access_key == "role-key"
+    assert settings.secret_key == "role-secret"
+    assert settings.token == "role-token"
+    assert other.access_key == "role-key"
 
 
 @pytest.mark.parametrize(
@@ -524,15 +658,16 @@ def test_get_credentials_validates_required_values(
     monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
     monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
     credentials = s3.AWSCredentials(str(config))
+    credentials.get_credentials()
 
     with pytest.raises(Exception, match=message):
-        credentials.get_credentials()
+        credentials._AWSCredentials__get_settings("bucket")
 
 
 def test_signature_key_uses_aws_hmac_chain(credentials):
     date = "20260101"
 
-    result = credentials.getSignatureKey(date, "s3", "eu-west-1")
+    result = credentials.getSignatureKey("secret-key", date, "s3", "eu-west-1")
 
     date_key = hmac.new(
         b"AWS4secret-key", date.encode(), hashlib.sha256

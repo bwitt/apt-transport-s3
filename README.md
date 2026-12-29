@@ -79,6 +79,27 @@ Endpoint        = 'nyc3.digitaloceanspaces.com'
 PathStyle       = True
 ```
 
+Options can be set per bucket in a `[bucket-name]` section, which overrides
+the top-level options for that bucket. Sections must come after the top-level
+options. A section with its own `AccessKeyId` inherits no other keys, so set
+its `SecretAccessKey` (and `Token`, if any) too. A bucket without its own
+`AccessKeyId` uses the top-level keys, the environment variables or the IAM
+role, in that order.
+
+```text
+AccessKeyId     = myaccesskey
+SecretAccessKey = mysecretaccesskey
+Region          = 'us-east-1'
+
+[my-other-bucket]
+AccessKeyId     = myotheraccesskey
+SecretAccessKey = myothersecretaccesskey
+Region          = 'eu-west-2'
+
+[my-vpc-bucket]
+Anonymous       = True
+```
+
 ### Minimal IAM policy for accessing repository
 
 ```json

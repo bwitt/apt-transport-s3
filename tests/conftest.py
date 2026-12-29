@@ -73,11 +73,20 @@ def s3():
 @pytest.fixture
 def credentials(s3):
     result = s3.AWSCredentials()
-    result.access_key = "access-key"
-    result.secret_key = "secret-key"
-    result.token = "session-token"
-    result.default_region = "eu-west-1"
+    result.config.update(
+        {
+            "AccessKeyId": "access-key",
+            "SecretAccessKey": "secret-key",
+            "Token": "session-token",
+            "Region": "eu-west-1",
+        }
+    )
     return result
+
+
+@pytest.fixture
+def settings(credentials):
+    return credentials._AWSCredentials__get_settings("bucket")
 
 
 @pytest.fixture

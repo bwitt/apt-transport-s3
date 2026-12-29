@@ -51,9 +51,9 @@ def test_virtual_host_request_signs_and_quotes_uri(
 
 def test_path_style_request_uses_custom_endpoint(s3, credentials, monkeypatch):
     freeze_time(s3, monkeypatch)
-    credentials.default_endpoint = "objects.example.test"
-    credentials.path_style = True
-    credentials.token = ""
+    credentials.config["Endpoint"] = "objects.example.test"
+    credentials.config["PathStyle"] = "True"
+    credentials.config["Token"] = ""
 
     request = credentials._request("s3://bucket/dists/stable/Packages")
 
@@ -63,17 +63,6 @@ def test_path_style_request_uses_custom_endpoint(s3, credentials, monkeypatch):
     request_headers = headers(request)
     assert "x-amz-security-token" not in request_headers
     assert "x-amz-security-token" not in request_headers["authorization"]
-
-
-def test_anonymous_request_is_unsigned(credentials):
-    credentials.anonymous = True
-
-    request = credentials._request("s3://bucket/dists/stable/Packages", 10)
-
-    assert request.full_url == (
-        "https://bucket.s3.eu-west-1.amazonaws.com/dists/stable/Packages"
-    )
-    assert headers(request) == {"range": "bytes=10-"}
 
 
 def test_request_uses_cached_region(s3, credentials, monkeypatch):
@@ -98,6 +87,40 @@ def test_request_can_override_and_cache_region(s3, credentials, monkeypatch):
 
     assert request.host == "bucket.s3.ap-southeast-2.amazonaws.com"
     assert credentials.bucket_regions["bucket"] == "ap-southeast-2"
+
+
+def test_request_uses_bucket_section_settings(s3, credentials, monkeypatch):
+    freeze_time(s3, monkeypatch)
+    credentials.bucket_configs["other"] = {
+        "AccessKeyId": "other-key",
+        "SecretAccessKey": "other-secret",
+        "Region": "us-east-2",
+    }
+
+    other = credentials._request("s3://other/key")
+    default = credentials._request("s3://bucket/key")
+
+    assert other.host == "other.s3.us-east-2.amazonaws.com"
+    assert headers(other)["authorization"].startswith(
+        "AWS4-HMAC-SHA256 Credential=other-key/20260102/us-east-2/s3/"
+    )
+    assert "x-amz-security-token" not in headers(other)
+    assert headers(default)["x-amz-security-token"] == "session-token"
+    assert default.host == "bucket.s3.eu-west-1.amazonaws.com"
+    assert headers(default)["authorization"].startswith(
+        "AWS4-HMAC-SHA256 Credential=access-key/20260102/eu-west-1/s3/"
+    )
+
+
+def test_anonymous_request_is_unsigned(credentials):
+    credentials.config.clear()
+    credentials.config["Region"] = "eu-west-1"
+    credentials.bucket_configs["bucket"] = {"Anonymous": "True"}
+
+    request = credentials._request("s3://bucket/key", resumeSize=42)
+
+    assert request.full_url == "https://bucket.s3.eu-west-1.amazonaws.com/key"
+    assert headers(request) == {"range": "bytes=42-"}
 
 
 def test_request_rejects_bucket_names_containing_dots(credentials):
@@ -147,9 +170,7 @@ def test_payload_hash_handles_empty_and_binary_payloads(credentials):
 
 @pytest.mark.parametrize("token", [None, "", "token"])
 def test_signed_headers_include_only_nonempty_tokens(credentials, token):
-    credentials.token = token
-
-    result = credentials._signed_headers()
+    result = credentials._signed_headers(token)
 
     expected = "host;x-amz-content-sha256;x-amz-date"
     if token:
@@ -157,13 +178,13 @@ def test_signed_headers_include_only_nonempty_tokens(credentials, token):
     assert result == expected
 
 
-def test_canonical_request_matches_sigv4_layout(credentials):
+def test_canonical_request_matches_sigv4_layout(credentials, settings):
     request = urllib.request.Request(
         "https://bucket.example.test/path", data=b"payload"
     )
 
     result = credentials._canonical_request(
-        request, "bucket.example.test", "20260102T030405Z"
+        settings, request, "bucket.example.test", "20260102T030405Z"
     )
 
     canonical = (
@@ -181,18 +202,22 @@ def test_canonical_request_matches_sigv4_layout(credentials):
     assert result == hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def test_authorization_header_matches_independent_signature(credentials):
+def test_authorization_header_matches_independent_signature(
+    credentials, settings
+):
     amzdate = "20260102T030405Z"
     canonical_hash = hashlib.sha256(b"canonical").hexdigest()
 
     result = credentials._authorization_header(
-        canonical_hash, amzdate, "eu-west-1"
+        settings, canonical_hash, amzdate, "eu-west-1"
     )
 
     scope = "20260102/eu-west-1/s3/aws4_request"
     string_to_sign = f"AWS4-HMAC-SHA256\n{amzdate}\n{scope}\n{canonical_hash}"
     signature = hmac.new(
-        credentials.getSignatureKey("20260102", "s3", "eu-west-1"),
+        credentials.getSignatureKey(
+            "secret-key", "20260102", "s3", "eu-west-1"
+        ),
         string_to_sign.encode(),
         hashlib.sha256,
     ).hexdigest()
@@ -294,7 +319,7 @@ def test_uriopen_rejects_invalid_redirect_regions(
 def test_uriopen_disables_redirect_for_custom_endpoint(
     credentials, monkeypatch
 ):
-    credentials.default_endpoint = "objects.example.test"
+    credentials.config["Endpoint"] = "objects.example.test"
     error = make_http_error(301, headers={"x-amz-bucket-region": "us-east-2"})
     monkeypatch.setattr(
         MODULE.urllib.request, "urlopen", Mock(side_effect=error)

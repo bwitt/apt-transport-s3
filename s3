@@ -35,6 +35,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from configobj import ConfigObj
 
@@ -87,18 +88,14 @@ class AWSCredentials:
             host, path_instance_metadata
         )
         self.session_token = None
-        self.path_style = False
-        self.anonymous = False
-        # We'll cache the region for every bucket we see
+        # Top-level options and per-bucket [bucket] sections
+        self.config = ConfigObj()
+        self.bucket_configs = {}
+        # Cache each bucket's settings and redirected region
+        self.bucket_settings = {}
         self.bucket_regions = {}
-        self.default_region = None
-        self.default_endpoint = None
-
-    def __get_region_for_bucket(self, bucket):
-        if bucket in self.bucket_regions:
-            return self.bucket_regions[bucket]
-        self.bucket_regions[bucket] = self.default_region
-        return self.default_region
+        self.default_keys = None
+        self.instance_region = None
 
     def __imdsv2_ensure_token(self):
         # Get IMDSv2 session token
@@ -188,6 +185,8 @@ cause is that you don't have IAM role on this machine"
             SecretAccessKey = mysecretkey
             Region = eu-west-2 # this is obligatory if instance is in different
                                  region then apt repo
+            [my-other-bucket] # overrides options above for this bucket
+            Anonymous = True # send unsigned requests
         """
 
         # Checking if 'file' exists, if it does read it
@@ -234,18 +233,24 @@ cause is that you don't have IAM role on this machine"
 
     def __get_region(self, config):
         """We need to know in which region bucket with the repository is, thus
-        this fucntion is going to load it from the config file or instance
-        metadata
+        this fucntion is going to load it from the config file, environment
+        or instance metadata
         """
         # try to load region from config file
         region = config.get("Region")
+        if region is None:
+            region = os.environ.get("AWS_REGION")
         # if region is not defied load it from instance metadata
         if region is None or region == "":
-            region = self.__request_json(self.instance_metadata)["region"]
+            if self.instance_region is None:
+                self.instance_region = self.__request_json(
+                    self.instance_metadata
+                )["region"]
+            region = self.instance_region
 
         return region
 
-    def __get_endpoint_for_region(self, region):
+    def __get_endpoint_for_region(self, endpoint, region):
         """Return the S3 endpoint host for the given region.
 
         If a custom Endpoint is configured it takes priority over region-based
@@ -254,8 +259,8 @@ cause is that you don't have IAM role on this machine"
         construct s3.<region>.amazonaws.com; cross-region 301 redirects are
         handled in uriopen().
         """
-        if self.default_endpoint is not None:
-            return self.default_endpoint
+        if endpoint is not None:
+            return endpoint
 
         if region in list(SPECIAL_REGION_ENDPOINTS.keys()):
             host = SPECIAL_REGION_ENDPOINTS[region]
@@ -265,79 +270,97 @@ cause is that you don't have IAM role on this machine"
         return host
 
     def __get_bool(self, config, key) -> bool:
-        """Return a boolean option from the config file, False if unset."""
+        """Return a boolean option, False if unset; ValueError if invalid."""
         try:
-            value = config.as_bool(key)
-        except (KeyError, AttributeError):
-            value = False
+            return config.as_bool(key)
+        except KeyError:
+            return False
 
-        if not isinstance(value, bool):
-            raise TypeError(f"{key} must be a boolean value")
-        return value
+    def __get_default_keys(self):
+        """Return keys from the environment, or else the IAM role."""
+        if self.default_keys is None:
+            data = {
+                "AccessKeyId": os.environ.get("AWS_ACCESS_KEY_ID"),
+                "SecretAccessKey": os.environ.get("AWS_SECRET_ACCESS_KEY"),
+                "Token": os.environ.get("AWS_SESSION_TOKEN"),
+            }
 
-    def __get_path_style(self, config) -> bool:
-        """Check if path style addressing is configured in the config file, if
-        it is return it as bool.
-        If in the config is not a boolean but some rubish throw a type error.
-        """
-        self.path_style = self.__get_bool(config, "PathStyle")
-        return self.path_style
+            if data["AccessKeyId"] is None:
+                self.__get_role()
+                data = self.__request_json(
+                    urllib.parse.urljoin(
+                        self.credentials_metadata, self.iamrole
+                    )
+                )
+
+            self.default_keys = data
+        return self.default_keys
+
+    def __get_settings(self, bucket):
+        """Return a bucket's settings, its [bucket] section overriding."""
+        if bucket not in self.bucket_settings:
+            self.bucket_settings[bucket] = self.__load_settings(bucket)
+        return self.bucket_settings[bucket]
+
+    def __load_settings(self, bucket):
+        section = self.bucket_configs.get(bucket, {})
+        config = ConfigObj()
+        config.merge(self.config)
+        config.merge(section)
+
+        settings = SimpleNamespace(
+            region=self.__get_region(config),
+            endpoint=config.get("Endpoint"),
+            path_style=self.__get_bool(config, "PathStyle"),
+            anonymous=self.__get_bool(config, "Anonymous"),
+            access_key=None,
+            secret_key=None,
+            token=None,
+        )
+
+        # Anonymous requests are unsigned, e.g. for a VPC bucket policy
+        if not settings.anonymous:
+            # A section with its own AccessKeyId inherits no top-level keys
+            data = section if "AccessKeyId" in section else self.config
+            if data.get("AccessKeyId") is None:
+                data = self.__get_default_keys()
+
+            settings.access_key = data.get("AccessKeyId")
+            if settings.access_key is None or settings.access_key == "":
+                raise Exception("AccessKeyId required")
+
+            settings.secret_key = data.get("SecretAccessKey")
+            if settings.secret_key is None or settings.secret_key == "":
+                raise Exception("SecretAccessKey required")
+
+            settings.token = data.get("Token")
+
+        return settings
 
     def get_credentials(self):
         """
-        Read IAM credentials from AWS metadata store.
+        Load the config file. A bucket's keys are resolved on first use from
+        its [bucket] section, the top-level options, environment variables or
+        the IAM role, in that order.
         Note: This method should be explicitly called after constructing new
               object, as in 'explicit is better than implicit'.
         """
-        data = {}
-
         try:
-            data = self.__load_config()
+            config = self.__load_config()
         except Exception:
-            pass
-
-        # Setting up AWS creds based on environment variables if env vars
-        # doesn't exist setting var value to None
-        if data.get("AccessKeyId") is None:
-            data["AccessKeyId"] = os.environ.get("AWS_ACCESS_KEY_ID")
-            data["SecretAccessKey"] = os.environ.get("AWS_SECRET_ACCESS_KEY")
-            data["Token"] = os.environ.get("AWS_SESSION_TOKEN")
-
-        if data.get("Region") is None:
-            data["Region"] = os.environ.get("AWS_REGION")
-
-        self.default_region = self.__get_region(data)
-        self.default_endpoint = data.get("Endpoint")
-        self.path_style = self.__get_path_style(data)
-        self.anonymous = self.__get_bool(data, "Anonymous")
-
-        # Unsigned requests need no keys, e.g. for a VPC bucket policy
-        if self.anonymous:
             return
 
-        if data.get("AccessKeyId") is None:
-            self.__get_role()
-            data = self.__request_json(
-                urllib.parse.urljoin(self.credentials_metadata, self.iamrole)
-            )
-
-        self.access_key = data["AccessKeyId"]
-        if self.access_key is None or self.access_key == "":
-            raise Exception("AccessKeyId required")
-
-        self.secret_key = data["SecretAccessKey"]
-        if self.secret_key is None or self.secret_key == "":
-            raise Exception("SecretAccessKey required")
-
-        self.token = data.get("Token")
+        for key, value in config.items():
+            if isinstance(value, dict):
+                self.bucket_configs[key] = value
+            else:
+                self.config[key] = value
 
     def v4Sign(self, key, msg):
         return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
 
-    def getSignatureKey(self, dateStamp, serviceName, region):
-        kDate = self.v4Sign(
-            ("AWS4" + self.secret_key).encode("utf-8"), dateStamp
-        )
+    def getSignatureKey(self, secret_key, dateStamp, serviceName, region):
+        kDate = self.v4Sign(("AWS4" + secret_key).encode("utf-8"), dateStamp)
         kRegion = self.v4Sign(kDate, region)
         kService = self.v4Sign(kRegion, serviceName)
         kSigning = self.v4Sign(kService, "aws4_request")
@@ -366,8 +389,11 @@ cause is that you don't have IAM role on this machine"
                         e.msg = f"{e} - {xmlResponse.find('Message').text}"
                 if e.code == 301:
                     new_region = e.headers.get("x-amz-bucket-region")
+                    settings = self.__get_settings(
+                        urllib.parse.urlparse(uri).netloc
+                    )
                     redirect_allowed = (
-                        self.default_endpoint is None
+                        settings.endpoint is None
                         and isinstance(new_region, str)
                         and re.match(r"^[a-z0-9]+(-[a-z0-9]+)*\Z", new_region)
                         is not None
@@ -415,14 +441,13 @@ cause is that you don't have IAM role on this machine"
 
         scheme = "https"
         bucket = uri_parsed.netloc
-        if new_region is None:
-            region = self.__get_region_for_bucket(bucket)
-        else:
+        settings = self.__get_settings(bucket)
+        if new_region is not None:
             self.bucket_regions[bucket] = new_region
-            region = new_region
-        host = self.__get_endpoint_for_region(region)
+        region = self.bucket_regions.get(bucket, settings.region)
+        host = self.__get_endpoint_for_region(settings.endpoint, region)
         quoted_path = urllib.parse.quote(uri_parsed.path, safe="-._~/")
-        if self.path_style:
+        if settings.path_style:
             path = f"/{bucket}{quoted_path}"
         else:
             host = f"{bucket}.{host}"
@@ -440,7 +465,7 @@ cause is that you don't have IAM role on this machine"
                     email.utils.formatdate(ifUnmodifiedSince, usegmt=True),
                 )
 
-        if self.anonymous:
+        if settings.anonymous:
             return request
 
         request.add_header("x-amz-content-sha256", self._payload_hash(request))
@@ -450,20 +475,24 @@ cause is that you don't have IAM role on this machine"
 
         request.add_header("x-amz-date", amzdate)
 
-        if self.token is not None and self.token != "":
-            request.add_header("x-amz-security-token", self.token)
+        if settings.token is not None and settings.token != "":
+            request.add_header("x-amz-security-token", settings.token)
 
-        canonical_request = self._canonical_request(request, host, amzdate)
+        canonical_request = self._canonical_request(
+            settings, request, host, amzdate
+        )
 
         authorization_header = self._authorization_header(
-            canonical_request, amzdate, region
+            settings, canonical_request, amzdate, region
         )
 
         request.add_header("Authorization", authorization_header)
 
         return request
 
-    def _authorization_header(self, canonical_request, amzdate, region):
+    def _authorization_header(
+        self, settings, canonical_request, amzdate, region
+    ):
         """
         AWS documentation for signing requests with v4Sign:
             https://docs.aws.amazon.com/general/latest/gr/sigv4_signing.html
@@ -483,20 +512,23 @@ cause is that you don't have IAM role on this machine"
             + canonical_request
         )
 
-        signing_key = self.getSignatureKey(datestamp, "s3", region)
+        signing_key = self.getSignatureKey(
+            settings.secret_key, datestamp, "s3", region
+        )
         signature = hmac.new(
             signing_key, string_to_sign.encode("utf-8"), hashlib.sha256
         ).hexdigest()
 
         authorization_header = (
-            f"{algorithm} Credential={self.access_key}/{credential_scope}, "
-            f"SignedHeaders={self._signed_headers()}, "
+            f"{algorithm} "
+            f"Credential={settings.access_key}/{credential_scope}, "
+            f"SignedHeaders={self._signed_headers(settings.token)}, "
             f"Signature={signature}"
         )
 
         return authorization_header
 
-    def _canonical_request(self, request, host, amzdate):
+    def _canonical_request(self, settings, request, host, amzdate):
 
         canonical_uri = request.selector
         canonical_querystring = ""
@@ -513,8 +545,10 @@ cause is that you don't have IAM role on this machine"
             + "\n"
         )
 
-        if self.token is not None and self.token != "":
-            canonical_headers += "x-amz-security-token:" + self.token + "\n"
+        if settings.token is not None and settings.token != "":
+            canonical_headers += (
+                "x-amz-security-token:" + settings.token + "\n"
+            )
 
         canonical_request = (
             request.get_method()
@@ -525,16 +559,16 @@ cause is that you don't have IAM role on this machine"
             + "\n"
             + canonical_headers
             + "\n"
-            + self._signed_headers()
+            + self._signed_headers(settings.token)
             + "\n"
             + self._payload_hash(request)
         )
 
         return hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
 
-    def _signed_headers(self):
+    def _signed_headers(self, token):
         signed_headers = "host;x-amz-content-sha256;x-amz-date"
-        if self.token is not None and self.token != "":
+        if token is not None and token != "":
             signed_headers += ";x-amz-security-token"
         return signed_headers
 
