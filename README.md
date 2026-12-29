@@ -110,6 +110,10 @@ as an APT configuration directive (for example in
 
 `Acquire::http::Proxy "http://myproxy:3128/";`
 
+As all requests to S3 use HTTPS, `Acquire::https::Proxy` takes precedence over
+`Acquire::http::Proxy` when both are set, and `DIRECT` disables the proxy.
+Without either, the usual `https_proxy` environment variable applies.
+
 Bucket name hosting repo can not contain dots in it's name as this (according
 to
 [AWS S3 naming convention](https://docs.aws.amazon.com/AmazonS3/latest/dev/BucketRestrictions.html))

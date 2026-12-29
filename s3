@@ -647,16 +647,31 @@ class S3_method:
 
     def configure(self, message):
         """
-        Reads APT configuration (dict) and checks for proxy settings by reading
-        all available options with in 'Config-Item' and lookinup
-        'Acquire::http::Proxy'
+        Reads APT configuration (dict) and applies 'Acquire::https::Proxy',
+        falling back to 'Acquire::http::Proxy'. 'DIRECT' disables the proxy.
         """
-        for item in message["Config-Item"]:
-            if item.startswith("Acquire::http::Proxy"):
-                (key, value) = item.split("=", 1)
-                if key == "Acquire::http::Proxy":
-                    os.environ["http_proxy"] = value
-                    os.environ["https_proxy"] = value
+        config = {}
+        for item in message.get("Config-Item", []):
+            (key, _, value) = item.partition("=")
+            # APT percent-encodes configuration keys and values
+            config[urllib.parse.unquote(key)] = urllib.parse.unquote(value)
+
+        for key in ("Acquire::https::Proxy", "Acquire::http::Proxy"):
+            proxy = config.get(key)
+            if proxy:
+                break
+        else:
+            return
+
+        # HTTPS only, so EC2 metadata requests bypass the proxy
+        if proxy == "DIRECT":
+            proxies = {}
+        else:
+            proxies = {"https": proxy}
+        # Replace any opener already built from the environment's proxies
+        urllib.request.install_opener(
+            urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+        )
 
     def _discard_partial(self):
         """Remove a partial download that can not be resumed safely."""

@@ -1,6 +1,7 @@
 import email.utils
 import io
 import os
+import urllib.request
 from datetime import datetime
 from unittest.mock import Mock
 
@@ -171,22 +172,83 @@ def test_run_rejects_unknown_message(method):
     method.fail.assert_called_once_with("Unknown")
 
 
-def test_configure_sets_proxy_environment(method, monkeypatch):
-    monkeypatch.delenv("http_proxy", raising=False)
-    monkeypatch.delenv("https_proxy", raising=False)
+def configured_proxies(s3, method, monkeypatch, message):
+    install_opener = Mock()
+    monkeypatch.setattr(s3.urllib.request, "install_opener", install_opener)
 
-    method.configure(
-        {
-            "Config-Item": [
+    method.configure(message)
+
+    if not install_opener.called:
+        return None
+    opener = install_opener.call_args.args[0]
+    handlers = [
+        handler
+        for handler in opener.handlers
+        if isinstance(handler, urllib.request.ProxyHandler)
+    ]
+    return handlers[0].proxies if handlers else {}
+
+
+@pytest.mark.parametrize(
+    "items, expected",
+    [
+        (
+            [
                 "Unrelated=value",
                 "Acquire::http::ProxyExtra=ignored",
                 "Acquire::http::Proxy=http://proxy.example:3128",
-            ]
-        }
+            ],
+            {"https": "http://proxy.example:3128"},
+        ),
+        (
+            [
+                "Acquire::http::Proxy=http://http-proxy:3128",
+                "Acquire::https::Proxy=http://https-proxy:3128",
+            ],
+            {"https": "http://https-proxy:3128"},
+        ),
+        (
+            [
+                "Acquire::http::Proxy=http://http-proxy:3128",
+                "Acquire::https::Proxy=DIRECT",
+            ],
+            {},
+        ),
+        (["Acquire::http::Proxy=DIRECT"], {}),
+        (
+            ["Acquire::http::Proxy=http://user:p%2540ss@proxy:3128"],
+            {"https": "http://user:p%40ss@proxy:3128"},
+        ),
+    ],
+)
+def test_configure_installs_https_proxy_opener(
+    s3, method, monkeypatch, items, expected
+):
+    monkeypatch.delenv("http_proxy", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+
+    proxies = configured_proxies(
+        s3, method, monkeypatch, {"Config-Item": items}
     )
 
-    assert os.environ["http_proxy"] == "http://proxy.example:3128"
-    assert os.environ["https_proxy"] == "http://proxy.example:3128"
+    assert proxies == expected
+    assert "http_proxy" not in os.environ
+    assert "https_proxy" not in os.environ
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {},
+        {"Config-Item": []},
+        {"Config-Item": ["APT::Architecture=amd64"]},
+        {"Config-Item": ["Acquire::http::Proxy::deb.debian.org=DIRECT"]},
+    ],
+)
+def test_configure_keeps_default_opener_without_proxy(
+    s3, method, monkeypatch, message
+):
+    assert configured_proxies(s3, method, monkeypatch, message) is None
 
 
 def test_discard_partial_removes_file_and_ignores_missing_file(
