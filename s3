@@ -560,10 +560,15 @@ class APTMessage:
 
 class S3_method:
     __eof = False
+    credentials_error = None
 
     def __init__(self, config_file="/etc/apt/s3auth.conf"):
         self.iam = AWSCredentials(config_file)
-        self.iam.get_credentials()
+        # Report credential errors per URI so APT can show them
+        try:
+            self.iam.get_credentials()
+        except Exception as e:
+            self.credentials_error = e
         self.send_capabilities()
 
     def fail(self, message="Failed"):
@@ -760,6 +765,9 @@ class S3_method:
         self.uri = msg["URI"][0]
 
         self.filename = msg["Filename"][0]
+
+        if self.credentials_error is not None:
+            raise self.credentials_error
 
         self.send_status({"URI": self.uri, "Message": "Waiting for headers"})
         allow_resume = True

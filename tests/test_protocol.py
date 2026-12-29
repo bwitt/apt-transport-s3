@@ -35,6 +35,7 @@ def test_method_initialises_credentials_and_sends_capabilities(
     assert method.iam is iam
     credentials_class.assert_called_once_with("config-file")
     iam.get_credentials.assert_called_once_with()
+    assert method.credentials_error is None
     assert capsys.readouterr().out == (
         "100 Capabilities\n"
         "Version: 1.1\n"
@@ -42,6 +43,44 @@ def test_method_initialises_credentials_and_sends_capabilities(
         "Send-Config: true\n"
         "\n"
     )
+
+
+def test_method_reports_credentials_error_for_each_uri(
+    s3, tmp_path, monkeypatch, capsys
+):
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"):
+        monkeypatch.delenv(name, raising=False)
+    config = tmp_path / "s3auth.conf"
+    config.write_text("Region = eu-west-1\n")
+    monkeypatch.setattr(
+        s3.urllib.request,
+        "urlopen",
+        Mock(side_effect=s3.urllib.error.URLError("no route to host")),
+    )
+
+    method = s3.S3_method(str(config))
+
+    assert capsys.readouterr().out.startswith("100 Capabilities\n")
+    monkeypatch.setattr(
+        s3.sys,
+        "stdin",
+        io.StringIO(
+            "601 Configuration\nConfig-Item: APT::Architecture=amd64\n\n"
+            + "".join(
+                f"600 URI Acquire\nURI: s3://bucket/{name}\n"
+                f"Filename: {tmp_path / name}\n\n"
+                for name in ("InRelease", "Release")
+            )
+        ),
+    )
+    assert method.run() == 0
+    failures = capsys.readouterr().out.split("\n\n")[:-1]
+    assert len(failures) == 2
+    for failure, name in zip(failures, ("InRelease", "Release")):
+        assert failure.startswith(
+            f"400 URI Failure\nURI: s3://bucket/{name}\n"
+        )
+        assert "you don't have IAM role on this machine" in failure
 
 
 def test_fail_sends_uri_failure(method, capsys):

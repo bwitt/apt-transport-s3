@@ -171,6 +171,19 @@ def test_fetch_discards_partial_after_invalid_content_range(method, tmp_path):
     )
 
 
+def test_fetch_raises_credentials_error_before_request(
+    method, tmp_path, capsys
+):
+    method.credentials_error = Exception("no credentials")
+    method.iam.uriopen = Mock()
+
+    with pytest.raises(Exception, match="no credentials"):
+        method.fetch(acquire(tmp_path / "Packages"))
+
+    method.iam.uriopen.assert_not_called()
+    assert capsys.readouterr().out == ""
+
+
 def test_fetch_reports_and_drains_http_error(method, tmp_path, capsys):
     target = tmp_path / "Packages"
     response = FakeResponse(
