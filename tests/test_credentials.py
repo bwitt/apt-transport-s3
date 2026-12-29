@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import socket
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -49,6 +50,7 @@ def test_credentials_initialises_metadata_urls(s3):
     assert credentials.default_region is None
     assert credentials.default_endpoint is None
     assert credentials.path_style is False
+    assert credentials.expiration is None
 
 
 def test_region_cache_returns_cached_and_default_regions(credentials):
@@ -521,3 +523,116 @@ def test_signature_key_uses_aws_hmac_chain(credentials):
 
 def s3_module(credentials):
     return MODULE
+
+
+def test_get_credentials_records_role_credentials_expiration(s3, monkeypatch):
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
+    credentials = s3.AWSCredentials("/definitely/missing")
+    credentials.iamrole = "apt-role"
+    monkeypatch.setattr(credentials, "_AWSCredentials__get_role", Mock())
+    monkeypatch.setattr(
+        credentials,
+        "_AWSCredentials__request_json",
+        Mock(
+            return_value={
+                "AccessKeyId": "role-key",
+                "SecretAccessKey": "role-secret",
+                "Expiration": "2026-01-02T03:04:05Z",
+            }
+        ),
+    )
+
+    credentials.get_credentials()
+
+    assert credentials.expiration == datetime(
+        2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc
+    )
+
+
+@pytest.mark.parametrize("value", [None, "", "tomorrow"])
+def test_parse_expiration_ignores_missing_or_invalid_values(
+    credentials, value
+):
+    assert credentials._AWSCredentials__parse_expiration(value) is None
+
+
+def test_get_credentials_config_credentials_do_not_expire(s3, tmp_path):
+    config = tmp_path / "s3auth.conf"
+    config.write_text(
+        "AccessKeyId = key\nSecretAccessKey = secret\nRegion = eu-west-1\n"
+    )
+    credentials = s3.AWSCredentials(str(config))
+    credentials.expiration = datetime.now(timezone.utc)
+
+    credentials.get_credentials()
+
+    assert credentials.expiration is None
+
+
+@pytest.mark.parametrize(
+    "lifetime, refreshed",
+    [
+        (None, False),
+        (timedelta(minutes=6), False),
+        (timedelta(minutes=4), True),
+        (timedelta(minutes=-1), True),
+    ],
+)
+def test_refresh_credentials_renews_expiring_credentials(
+    credentials, monkeypatch, lifetime, refreshed
+):
+    credentials.session_token = b"token"
+    if lifetime is not None:
+        credentials.expiration = datetime.now(timezone.utc) + lifetime
+    get_credentials = Mock()
+    monkeypatch.setattr(credentials, "get_credentials", get_credentials)
+
+    credentials.refresh_credentials()
+
+    assert get_credentials.called is refreshed
+    assert (credentials.session_token is None) is refreshed
+
+
+def test_uriopen_refreshes_expiring_role_credentials(s3, monkeypatch):
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
+    credentials = s3.AWSCredentials("/definitely/missing")
+    lifetimes = [timedelta(minutes=1), timedelta(hours=6)]
+    tokens = []
+    issued = []
+
+    def urlopen(request, data=None, timeout=None):
+        url = request.full_url
+        if url.startswith("https://"):
+            return FakeResponse()
+        if url == credentials.session_token_metadata:
+            tokens.append(f"token-{len(tokens) + 1}".encode())
+            return FakeResponse(body=tokens[-1])
+        assert request.get_header("X-aws-ec2-metadata-token") == tokens[-1]
+        if url == credentials.credentials_metadata:
+            return FakeResponse(body=b"apt-role")
+        issued.append(f"ASIA{len(issued) + 1}")
+        expiration = datetime.now(timezone.utc) + lifetimes.pop(0)
+        return FakeResponse(
+            body=json.dumps(
+                {
+                    "AccessKeyId": issued[-1],
+                    "SecretAccessKey": "secret",
+                    "Token": "token",
+                    "Expiration": expiration.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", urlopen)
+    credentials.get_credentials()
+    keys = [credentials.access_key]
+    for _ in range(2):
+        credentials.uriopen("s3://bucket/key")
+        keys.append(credentials.access_key)
+
+    assert keys == ["ASIA1", "ASIA2", "ASIA2"]
+    assert len(tokens) == 2

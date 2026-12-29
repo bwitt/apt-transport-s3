@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from configobj import ConfigObj
 
@@ -44,6 +44,9 @@ SPECIAL_REGION_ENDPOINTS = {
     "cn-north-1": "s3.cn-north-1.amazonaws.com.cn",
     "cn-northwest-1": "s3.cn-northwest-1.amazonaws.com.cn",
 }
+
+# EC2 rotates role credentials at least five minutes before they expire
+CREDENTIALS_REFRESH_MARGIN = timedelta(minutes=5)
 
 TOKEN_TTL_SECONDS = 21600
 TOKEN_HEADER = "X-aws-ec2-metadata-token"
@@ -92,6 +95,7 @@ class AWSCredentials:
         self.bucket_regions = {}
         self.default_region = None
         self.default_endpoint = None
+        self.expiration = None
 
     def __get_region_for_bucket(self, bucket):
         if bucket in self.bucket_regions:
@@ -307,11 +311,13 @@ cause is that you don't have IAM role on this machine"
         self.default_endpoint = data.get("Endpoint")
         self.path_style = self.__get_path_style(data)
 
+        self.expiration = None
         if data.get("AccessKeyId") is None:
             self.__get_role()
             data = self.__request_json(
                 urllib.parse.urljoin(self.credentials_metadata, self.iamrole)
             )
+            self.expiration = self.__parse_expiration(data.get("Expiration"))
 
         self.access_key = data["AccessKeyId"]
         if self.access_key is None or self.access_key == "":
@@ -322,6 +328,26 @@ cause is that you don't have IAM role on this machine"
             raise Exception("SecretAccessKey required")
 
         self.token = data.get("Token")
+
+    @staticmethod
+    def __parse_expiration(value):
+        try:
+            return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            )
+        except (TypeError, ValueError):
+            return None
+
+    def refresh_credentials(self):
+        """Fetch new temporary credentials if the current ones expire soon."""
+        if (
+            self.expiration is not None
+            and datetime.now(timezone.utc)
+            >= self.expiration - CREDENTIALS_REFRESH_MARGIN
+        ):
+            # The metadata session token may have expired too
+            self.session_token = None
+            self.get_credentials()
 
     def v4Sign(self, key, msg):
         return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
@@ -338,6 +364,7 @@ cause is that you don't have IAM role on this machine"
     def uriopen(self, uri, resumeSize=0, ifUnmodifiedSince=None):
         """uriopen(uri) open the remote file and return a file object."""
         region = None
+        self.refresh_credentials()
         for attempt in range(RETRIES, 0, -1):
             try:
                 # _request always constructs an HTTPS URL.
