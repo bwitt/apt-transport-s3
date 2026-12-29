@@ -113,7 +113,8 @@ as an APT configuration directive (for example in
 Bucket name hosting repo can not contain dots in it's name as this (according
 to
 [AWS S3 naming convention](https://docs.aws.amazon.com/AmazonS3/latest/dev/BucketRestrictions.html))
-will invalidate virtual host style paths TLS certificates.
+will invalidate virtual host style paths TLS certificates, unless `PathStyle`
+is set to `True`.
 
 ## Testing
 

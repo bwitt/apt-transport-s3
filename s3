@@ -397,12 +397,12 @@ cause is that you don't have IAM role on this machine"
         # Below if statement is to accommodate AWS guidance in regards buckets
         # naming convention presented in
         # https://docs.aws.amazon.com/AmazonS3/latest/dev/BucketRestrictions.html
-        # S3 bucket names for apt repo can NOT contain '.' in the name
-        # otherwise TLS certs are broken
-        if "." in uri_parsed.netloc:
+        # With virtual-hosted-style requests S3 bucket names for apt repo can
+        # NOT contain '.' in the name otherwise TLS certs are broken
+        if "." in uri_parsed.netloc and not self.path_style:
             raise Exception(
-                "uri should not include fully qualified domain \
- name for bucket"
+                "uri should not include fully qualified domain name for "
+                "bucket, bucket names with dots require PathStyle = True"
             )
 
         scheme = "https"

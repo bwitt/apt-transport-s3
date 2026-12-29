@@ -90,8 +90,24 @@ def test_request_can_override_and_cache_region(s3, credentials, monkeypatch):
 
 
 def test_request_rejects_bucket_names_containing_dots(credentials):
-    with pytest.raises(Exception, match="fully qualified domain"):
+    with pytest.raises(Exception, match="require PathStyle = True"):
         credentials._request("s3://bucket.example/key")
+
+
+def test_path_style_request_allows_bucket_names_containing_dots(
+    s3, credentials, monkeypatch
+):
+    freeze_time(s3, monkeypatch)
+    credentials.path_style = True
+
+    request = credentials._request("s3://apt.example.com/Release")
+
+    assert request.full_url == (
+        "https://s3.eu-west-1.amazonaws.com/apt.example.com/Release"
+    )
+    assert headers(request)["authorization"].startswith(
+        "AWS4-HMAC-SHA256 Credential=access-key/"
+    )
 
 
 def test_resume_request_adds_range_and_precondition(
